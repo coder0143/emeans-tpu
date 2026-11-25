@@ -61,10 +61,16 @@ def _score_block(
             preferred_element_type=jnp.int32,
         ).astype(jnp.float32)
     else:
+        matmul_prec = (
+            jax.lax.Precision.HIGHEST
+            if dtype == jnp.float32
+            else jax.lax.Precision.DEFAULT
+        )
         dots = jax.lax.dot_general(
             x_rep,
             c_block,
             dimension_numbers=(((1,), (1,)), ((), ())),
+            precision=matmul_prec,
             preferred_element_type=jnp.float32,
         )
     return c_norm_block[None, :] - 2.0 * dots
@@ -507,3 +513,182 @@ def jit_train_step(
         slow_usage,
         labels,
     )
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "k",
+        "assignment_dtype",
+        "spherical",
+        "centroid_chunk_size",
+        "assignment_chunk_size",
+        "unused_threshold",
+        "split_epsilon",
+        "collect_pass_sums",
+        "has_slow_ema",
+        "capture_labels",
+    ),
+)
+def jit_train_epoch(
+    x_data: jax.Array,
+    batch_indices: jax.Array,
+    batch_masks: jax.Array,
+    centroids: jax.Array,
+    usage: jax.Array,
+    pass_counts: jax.Array,
+    pass_sums: jax.Array,
+    epoch_obj: jax.Array,
+    n_splits_acc: jax.Array,
+    alphas: jax.Array,
+    decays: jax.Array,
+    do_revives: jax.Array,
+    rng_key: jax.Array,
+    slow_centroids: jax.Array,
+    slow_usage: jax.Array,
+    slow_alpha: jax.Array,
+    *,
+    k: int,
+    assignment_dtype: jnp.dtype,
+    spherical: bool,
+    centroid_chunk_size: int,
+    assignment_chunk_size: int,
+    unused_threshold: float,
+    split_epsilon: float,
+    collect_pass_sums: bool,
+    has_slow_ema: bool,
+    capture_labels: bool,
+):
+    """Run an entire epoch inside a single XLA ``fori_loop`` with zero host sync."""
+    n_steps, b_padded = batch_indices.shape
+    labels_buf = jnp.zeros(
+        (n_steps, b_padded) if capture_labels else (1, 1), dtype=jnp.int32
+    )
+
+    def _body(step_i, carry):
+        c, u, pc, ps, obj, ns, sc, su, key, lbl_buf = carry
+        idx = batch_indices[step_i]
+        mask = batch_masks[step_i]
+        safe_idx = jnp.maximum(idx, 0)
+        x_raw = x_data[safe_idx]
+        if assignment_dtype == jnp.int8:
+            x_assign = (
+                x_raw
+                if x_raw.dtype == jnp.int8
+                else jnp.clip(jnp.round(x_raw), -128.0, 127.0).astype(jnp.int8)
+            )
+        else:
+            x_assign = x_raw if x_raw.dtype == assignment_dtype else x_raw.astype(assignment_dtype)
+        x_fp32 = x_raw.astype(jnp.float32)
+
+        key, step_key = jax.random.split(key)
+        alpha = alphas[step_i]
+        decay = decays[step_i]
+        do_rev = do_revives[step_i]
+
+        c_rep, c_norm = prepare_centroids_for_assignment(
+            c, assignment_dtype, spherical=spherical
+        )
+        dist, labels = tiled_assign(
+            x_assign,
+            c_rep,
+            c_norm,
+            assignment_dtype=assignment_dtype,
+            spherical=spherical,
+            centroid_chunk_size=centroid_chunk_size,
+            assignment_chunk_size=assignment_chunk_size,
+        )
+        sums, counts, batch_obj = accumulate_batch_stats(
+            x_fp32, labels, dist, mask, k, spherical=spherical
+        )
+        pc = pc + counts
+        if collect_pass_sums:
+            ps = ps + sums
+        obj = obj + batch_obj
+
+        replace_usage = alpha == 1.0
+        c, u = ema_update_step(c, u, sums, counts, alpha, decay, replace_usage=replace_usage)
+        if has_slow_ema:
+            sc, su = ema_update_step(
+                sc, su, sums, counts, slow_alpha, 1.0 - slow_alpha, replace_usage=False
+            )
+
+        def _run_revive(op):
+            oc, ou, osc, osu, okey = op
+            nc, nu, nsc, nsu, nsp = revive_dead_clusters(
+                oc,
+                ou,
+                okey,
+                unused_threshold=unused_threshold,
+                split_epsilon=split_epsilon,
+                assignment_dtype=assignment_dtype,
+                slow_centroids=osc if has_slow_ema else None,
+                slow_usage=osu if has_slow_ema else None,
+            )
+            return nc, nu, (nsc if has_slow_ema else osc), (nsu if has_slow_ema else osu), nsp
+
+        c, u, sc, su, step_splits = jax.lax.cond(
+            do_rev,
+            _run_revive,
+            lambda op: (*op[:4], jnp.int32(0)),
+            (c, u, sc, su, step_key),
+        )
+        ns = ns + step_splits
+        if capture_labels:
+            lbl_buf = lbl_buf.at[step_i].set(labels)
+        return (c, u, pc, ps, obj, ns, sc, su, key, lbl_buf)
+
+    init_carry = (
+        centroids,
+        usage,
+        pass_counts,
+        pass_sums,
+        epoch_obj,
+        n_splits_acc,
+        slow_centroids,
+        slow_usage,
+        rng_key,
+        labels_buf,
+    )
+    c, u, pc, ps, obj, ns, sc, su, key, lbl_buf = jax.lax.fori_loop(
+        0, n_steps, _body, init_carry
+    )
+    return c, u, pc, ps, obj, ns, sc, su, key, lbl_buf
+
+
+@partial(jax.jit, static_argnames=("n", "rows", "batch_size", "b_padded"))
+def build_epoch_batches_jax(
+    perm_key: jax.Array,
+    *,
+    n: int,
+    rows: int,
+    batch_size: int,
+    b_padded: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Generate shuffled ``(n_steps, b_padded)`` batch indices & masks on-device."""
+    order = jax.random.permutation(perm_key, n).astype(jnp.int32)
+    n_steps = (rows + batch_size - 1) // batch_size
+    if batch_size == b_padded:
+        total = n_steps * b_padded
+        pad = total - rows
+        idx_flat = order[:rows]
+        mask_flat = jnp.ones((rows,), dtype=jnp.bool_)
+        if pad > 0:
+            idx_flat = jnp.pad(idx_flat, ((0, pad),))
+            mask_flat = jnp.pad(mask_flat, ((0, pad),))
+        return idx_flat.reshape(n_steps, b_padded), mask_flat.reshape(n_steps, b_padded)
+
+    # Multi-device where batch_size wasn't already a multiple of n_devs
+    b_idx = jnp.zeros((n_steps, b_padded), dtype=jnp.int32)
+    b_mask = jnp.zeros((n_steps, b_padded), dtype=jnp.bool_)
+    full_steps = rows // batch_size
+    if full_steps > 0:
+        b_idx = b_idx.at[:full_steps, :batch_size].set(
+            order[: full_steps * batch_size].reshape(full_steps, batch_size)
+        )
+        b_mask = b_mask.at[:full_steps, :batch_size].set(True)
+    rem = rows - full_steps * batch_size
+    if rem > 0:
+        b_idx = b_idx.at[full_steps, :rem].set(order[full_steps * batch_size : rows])
+        b_mask = b_mask.at[full_steps, :rem].set(True)
+    return b_idx, b_mask

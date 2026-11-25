@@ -23,15 +23,19 @@ from jax.sharding import PartitionSpec as P
 
 from .distributed import (
     create_device_mesh,
+    make_replicated_epoch_fn,
     make_replicated_train_step_fn,
     make_sharded_assign_fn,
+    make_sharded_epoch_fn,
     make_sharded_train_step_fn,
 )
 from .ivf import IndexIVFFlat
 from .kernels import (
     accumulate_batch_stats,
+    build_epoch_batches_jax,
     ema_update_step,
     jit_assign_batch,
+    jit_train_epoch,
     jit_train_step,
     prepare_centroids_for_assignment,
     revive_dead_clusters,
@@ -803,9 +807,242 @@ class Emeans(_EmeansSharedMixin):
 
         assignments = np.full(n, -1, dtype=np.int64) if self.capture_assignments else None
 
-        # Keep a single copy of x_jax and cast/decode per batch to minimize HBM/VRAM usage.
+        # Keep a single copy of x_jax and run full-epoch XLA fori_loop when quantizer is None.
         n_epochs = len(self.recipe["epoch_rows"])
         step_fns: dict[bool, Any] = {}
+        epoch_fns: dict[tuple[bool, bool], Any] = {}
+
+        if self.quantizer is None:
+            use_spmd = self._resolved_sharding in ("replicated", "sharded")
+            data_sharded = False
+            if use_spmd:
+                n_bytes = int(x_jax.size) * int(x_jax.dtype.itemsize)
+                data_sharded = n_bytes > (2 << 30)
+                if data_sharded:
+                    pad_n = (n_devs - (n % n_devs)) % n_devs
+                    x_res = jnp.pad(x_jax, ((0, pad_n), (0, 0))) if pad_n else x_jax
+                    target_sh = NamedSharding(self.mesh, P("devices", None))
+                    if getattr(x_res, "sharding", None) != target_sh:
+                        x_res = jax.device_put(x_res, target_sh)
+                    n_local_pad = x_res.shape[0] // n_devs
+                else:
+                    target_sh = NamedSharding(self.mesh, P())
+                    x_res = (
+                        x_jax
+                        if getattr(x_jax, "sharding", None) == target_sh
+                        else jax.device_put(x_jax, target_sh)
+                    )
+                    n_local_pad = n
+            else:
+                x_res = x_jax
+                n_local_pad = n
+
+            try:
+                for epoch, rows in enumerate(self.recipe["epoch_rows"]):
+                    is_last = epoch == n_epochs - 1
+                    collect_sums = is_last and self.finalization in ("last_epoch_mean", "none")
+                    capture_lbl = bool(assignments is not None and is_last)
+                    n_steps = (rows + batch_size - 1) // batch_size
+
+                    if use_spmd and data_sharded:
+                        # Shard-local permutation per device for >2 GiB datasets (Section M.1).
+                        b_local = b_padded // n_devs
+                        b_idx_shards = np.zeros((n_steps, n_devs, b_local), dtype=np.int32)
+                        b_mask_shards = np.zeros((n_steps, n_devs, b_local), dtype=bool)
+                        global_orders = []
+                        for r_id in range(n_devs):
+                            valid_r = max(0, min(n_local_pad, n - r_id * n_local_pad))
+                            loc_ord = np.random.RandomState(
+                                epoch_seed(self.seed + r_id, epoch)
+                            ).permutation(valid_r)
+                            take_r = min(valid_r, (rows + n_devs - 1) // n_devs)
+                            loc_ord = loc_ord[:take_r]
+                            global_orders.append(r_id * n_local_pad + loc_ord)
+                            for s in range(n_steps):
+                                a = s * b_local
+                                b = min(a + b_local, take_r)
+                                if b > a:
+                                    b_idx_shards[s, r_id, : b - a] = loc_ord[a:b]
+                                    b_mask_shards[s, r_id, : b - a] = True
+                        b_idx_np = b_idx_shards.reshape(n_steps, b_padded)
+                        b_mask_np = b_mask_shards.reshape(n_steps, b_padded)
+                    elif self._platform == "tpu" and n > 16_384:
+                        # On TPU at scale, permute on-device to avoid ~35ms/epoch CPU permutation.
+                        b_idx_j, b_mask_j = build_epoch_batches_jax(
+                            jax.random.PRNGKey(epoch_seed(self.seed, epoch)),
+                            n=n,
+                            rows=rows,
+                            batch_size=batch_size,
+                            b_padded=b_padded,
+                        )
+                        b_idx_np = b_mask_np = None
+                    else:
+                        order = np.random.RandomState(epoch_seed(self.seed, epoch)).permutation(n)
+                        b_idx_np = np.zeros((n_steps, b_padded), dtype=np.int32)
+                        b_mask_np = np.zeros((n_steps, b_padded), dtype=bool)
+                        full_steps = rows // batch_size
+                        if full_steps > 0 and batch_size == b_padded:
+                            b_idx_np[:full_steps] = order[: full_steps * batch_size].reshape(
+                                full_steps, batch_size
+                            )
+                            b_mask_np[:full_steps] = True
+                            rem_start = full_steps * batch_size
+                            if rem_start < rows:
+                                rem = rows - rem_start
+                                b_idx_np[full_steps, :rem] = order[rem_start:rows]
+                                b_mask_np[full_steps, :rem] = True
+                        else:
+                            for s in range(n_steps):
+                                st = s * batch_size
+                                en = min(st + batch_size, rows)
+                                ln = en - st
+                                b_idx_np[s, :ln] = order[st:en]
+                                b_mask_np[s, :ln] = True
+
+                    s_end = self._step + n_steps
+                    ep_alphas = jnp.asarray(self._alphas[self._step : s_end], dtype=jnp.float32)
+                    ep_decays = jnp.asarray(self._decays[self._step : s_end], dtype=jnp.float32)
+                    ep_revives = jnp.asarray(
+                        ((np.arange(self._step, s_end) + 1) % CHECK_UNUSED_EVERY == 0)
+                        & (self._unused_threshold > 0.0),
+                        dtype=jnp.bool_,
+                    )
+                    slow_alpha = jnp.float32(self._slow_alpha)
+
+                    if use_spmd:
+                        key_fn = (collect_sums, capture_lbl)
+                        if key_fn not in epoch_fns:
+                            common_ep = dict(
+                                assignment_dtype=self._assignment_dtype,
+                                spherical=self.spherical,
+                                centroid_chunk_size=self.centroid_chunk_size,
+                                assignment_chunk_size=self._get_assignment_chunk_size(),
+                                unused_threshold=self._unused_threshold,
+                                split_epsilon=SPLIT_EPSILON,
+                                collect_pass_sums=collect_sums,
+                                has_slow_ema=self.track_slow_ema,
+                                capture_labels=capture_lbl,
+                                data_sharded=data_sharded,
+                            )
+                            if self._resolved_sharding == "replicated":
+                                epoch_fns[key_fn] = make_replicated_epoch_fn(
+                                    self.mesh, k=self.k, **common_ep
+                                )
+                            else:
+                                epoch_fns[key_fn] = make_sharded_epoch_fn(
+                                    self.mesh,
+                                    global_k=self.k,
+                                    k_local=self._k_local,
+                                    **common_ep,
+                                )
+                        rep = NamedSharding(self.mesh, P())
+                        b_sh = NamedSharding(self.mesh, P(None, "devices"))
+                        if b_idx_np is not None:
+                            b_idx_j = jax.device_put(b_idx_np, b_sh)
+                            b_mask_j = jax.device_put(b_mask_np, b_sh)
+                        else:
+                            b_idx_j = jax.device_put(b_idx_j, b_sh)
+                            b_mask_j = jax.device_put(b_mask_j, b_sh)
+                        (
+                            self._centroids,
+                            self._usage,
+                            self._pass_counts,
+                            self._pass_sums,
+                            self._epoch_obj,
+                            self._n_splits_acc,
+                            self._slow_centroids,
+                            self._slow_usage,
+                            self._rng_key,
+                            lbl_buf,
+                        ) = epoch_fns[key_fn](
+                            x_res,
+                            b_idx_j,
+                            b_mask_j,
+                            self._centroids,
+                            self._usage,
+                            self._pass_counts,
+                            self._pass_sums,
+                            self._epoch_obj,
+                            self._n_splits_acc,
+                            jax.device_put(ep_alphas, rep),
+                            jax.device_put(ep_decays, rep),
+                            jax.device_put(ep_revives, rep),
+                            jax.device_put(self._rng_key, rep),
+                            self._slow_centroids,
+                            self._slow_usage,
+                            jax.device_put(slow_alpha, rep),
+                        )
+                    else:
+                        (
+                            self._centroids,
+                            self._usage,
+                            self._pass_counts,
+                            self._pass_sums,
+                            self._epoch_obj,
+                            self._n_splits_acc,
+                            self._slow_centroids,
+                            self._slow_usage,
+                            self._rng_key,
+                            lbl_buf,
+                        ) = jit_train_epoch(
+                            x_res,
+                            jnp.asarray(b_idx_np) if b_idx_np is not None else b_idx_j,
+                            jnp.asarray(b_mask_np) if b_mask_np is not None else b_mask_j,
+                            self._centroids,
+                            self._usage,
+                            self._pass_counts,
+                            self._pass_sums,
+                            self._epoch_obj,
+                            self._n_splits_acc,
+                            ep_alphas,
+                            ep_decays,
+                            ep_revives,
+                            self._rng_key,
+                            self._slow_centroids,
+                            self._slow_usage,
+                            slow_alpha,
+                            k=self.k,
+                            assignment_dtype=self._assignment_dtype,
+                            spherical=self.spherical,
+                            centroid_chunk_size=self.centroid_chunk_size,
+                            assignment_chunk_size=self._get_assignment_chunk_size(),
+                            unused_threshold=self._unused_threshold,
+                            split_epsilon=SPLIT_EPSILON,
+                            collect_pass_sums=collect_sums,
+                            has_slow_ema=self.track_slow_ema,
+                            capture_labels=capture_lbl,
+                        )
+
+                    if capture_lbl:
+                        lbl_np = _host_gather(lbl_buf)
+                        if use_spmd and data_sharded:
+                            b_local = b_padded // n_devs
+                            lbl_s = lbl_np.reshape(n_steps, n_devs, b_local)
+                            m_s = b_mask_np.reshape(n_steps, n_devs, b_local)
+                            idx_s = b_idx_np.reshape(n_steps, n_devs, b_local)
+                            for r_id in range(n_devs):
+                                valid_r = m_s[:, r_id, :]
+                                g_ids = r_id * n_local_pad + idx_s[:, r_id, :][valid_r]
+                                valid_g = g_ids < n
+                                assignments[g_ids[valid_g]] = lbl_s[:, r_id, :][valid_r][valid_g]
+                        else:
+                            if b_idx_np is None:
+                                b_idx_np = _host_gather(b_idx_j)
+                                b_mask_np = _host_gather(b_mask_j)
+                            flat_mask = b_mask_np.ravel()
+                            assignments[b_idx_np.ravel()[flat_mask]] = lbl_np.ravel()[flat_mask]
+
+                    self._step = s_end
+                    self._epoch_rows_done = rows
+                    self.end_epoch()
+                self.finalize()
+            except BaseException:
+                self._failed = True
+                self.assignments = None
+                raise
+
+            self.assignments = assignments
+            return self.centroids, self.assignments
 
         try:
             for epoch, rows in enumerate(self.recipe["epoch_rows"]):

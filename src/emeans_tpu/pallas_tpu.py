@@ -1,10 +1,10 @@
-"""Optional Mosaic Pallas TPU kernel for VMEM-tiled nearest-centroid assignment.
+"""Mosaic Pallas TPU kernel for VMEM-tiled nearest-centroid assignment.
 
 Fuses distance matrix multiplication and argmin reduction inside TPU VMEM/MXU
-without materializing the ``(B, k)`` distance matrix in HBM, targeting TPU v5e
-(128x128 MXU) and TPU v6e/Trillium (256x256 MXU).
+without materializing the ``(B, k)`` distance matrix in HBM, targeting TPU v4,
+v5e (128x128 MXU), and v6e/Trillium (256x256 MXU).
 
-Can be tested locally on CPU via ``interpret=True`` (``pltpu.InterpretParams()``).
+Can be tested locally on CPU/GPU via ``interpret=True`` (``pltpu.InterpretParams()``).
 """
 
 from __future__ import annotations
@@ -25,13 +25,13 @@ def _align_up(value: int, alignment: int) -> int:
 
 def is_pallas_tpu_supported(device_platform: str, d: int, k: int) -> bool:
     """Check whether Pallas TPU assignment can run natively on the active platform."""
-    return device_platform == "tpu" and d >= 1 and k >= 1
+    return device_platform == "tpu" and 1 <= d <= 4096 and k >= 1
 
 
 def _pallas_assign_kernel(
     x_ref,
     c_ref,
-    c_norm_ref,
+    cn_ref,
     best_dist_out_ref,
     best_idx_out_ref,
     best_dist_scratch,
@@ -40,36 +40,58 @@ def _pallas_assign_kernel(
     num_k_blocks: int,
     bk: int,
 ):
-    """Pallas TPU kernel iterating over centroid tiles in VMEM."""
+    """Pallas TPU kernel iterating over centroid tiles in VMEM.
+
+    Uses 2D ``(bm, 128)`` and ``(8, bk)`` VMEM tiles compatible with Mosaic TPU
+    DMA/register constraints, and FP32 cross-lane min reduction for ``argmin``.
+    """
     bm = x_ref.shape[0]
     k_tile_idx = pl.program_id(1)
 
     @pl.when(k_tile_idx == 0)
     def _init_scratch():
-        best_dist_scratch[...] = jnp.full((bm,), jnp.inf, dtype=jnp.float32)
-        best_idx_scratch[...] = jnp.zeros((bm,), dtype=jnp.int32)
+        best_dist_scratch[...] = jnp.full((bm, 128), jnp.inf, dtype=jnp.float32)
+        best_idx_scratch[...] = jnp.zeros((bm, 128), dtype=jnp.int32)
 
     x_tile = x_ref[...]
     c_tile = c_ref[...]
-    c_norm_tile = c_norm_ref[...]
+    c_norm_tile = cn_ref[0:1, :]  # (1, bk)
 
-    # MXU BF16/FP32 matmul accumulating in FP32.
+    matmul_prec = (
+        jax.lax.Precision.HIGHEST
+        if x_tile.dtype == jnp.float32
+        else jax.lax.Precision.DEFAULT
+    )
     dots = jax.lax.dot_general(
         x_tile,
         c_tile,
         dimension_numbers=(((1,), (1,)), ((), ())),
+        precision=matmul_prec,
         preferred_element_type=jnp.float32,
     )
-    scores = c_norm_tile[None, :] - 2.0 * dots
-    tile_best_score = jnp.min(scores, axis=1)
-    tile_best_local = jnp.argmin(scores, axis=1).astype(jnp.int32)
+    scores = c_norm_tile - 2.0 * dots
+
+    tile_best_score = jnp.min(scores, axis=1, keepdims=True)
+    # Mosaic TPU iota requires int32, and cross-lane min requires fp32/bf16.
+    idx_grid = jnp.broadcast_to(
+        jnp.arange(bk, dtype=jnp.int32).astype(jnp.float32)[None, :],
+        (bm, bk),
+    )
+    tile_best_local = jnp.min(
+        jnp.where(scores == tile_best_score, idx_grid, float(bk)),
+        axis=1,
+        keepdims=True,
+    ).astype(jnp.int32)
     tile_best_idx = tile_best_local + k_tile_idx * bk
+
+    bscore_128 = jnp.broadcast_to(tile_best_score, (bm, 128))
+    bidx_128 = jnp.broadcast_to(tile_best_idx, (bm, 128))
 
     prev_score = best_dist_scratch[...]
     prev_idx = best_idx_scratch[...]
-    better = tile_best_score < prev_score
-    next_score = jnp.where(better, tile_best_score, prev_score)
-    next_idx = jnp.where(better, tile_best_idx, prev_idx)
+    better = bscore_128 < prev_score
+    next_score = jnp.where(better, bscore_128, prev_score)
+    next_idx = jnp.where(better, bidx_128, prev_idx)
     best_dist_scratch[...] = next_score
     best_idx_scratch[...] = next_idx
 
@@ -120,28 +142,32 @@ def pallas_assign_tpu(
     n_pad = _align_up(n, bm)
     k_pad = _align_up(k, bk)
 
-    if n_pad != n or d_pad != d:
-        x_in = jnp.pad(x_rep, ((0, n_pad - n), (0, d_pad - d)))
-    else:
-        x_in = x_rep
-
-    if k_pad != k or d_pad != d:
-        c_in = jnp.pad(c_rep, ((0, k_pad - k), (0, d_pad - d)))
-        c_norm_in = jnp.pad(c_norm, ((0, k_pad - k),), constant_values=jnp.inf)
-    else:
-        c_in = c_rep
-        c_norm_in = c_norm
+    x_in = (
+        jnp.pad(x_rep, ((0, n_pad - n), (0, d_pad - d)))
+        if (n_pad != n or d_pad != d)
+        else x_rep
+    )
+    c_in = (
+        jnp.pad(c_rep, ((0, k_pad - k), (0, d_pad - d)))
+        if (k_pad != k or d_pad != d)
+        else c_rep
+    )
+    c_norm_1d = (
+        jnp.pad(c_norm, ((0, k_pad - k),), constant_values=jnp.inf)
+        if k_pad != k
+        else c_norm
+    )
+    c_norm_2d = jnp.broadcast_to(c_norm_1d[None, :], (8, k_pad))
 
     num_q_blocks = n_pad // bm
     num_k_blocks = k_pad // bk
-
     interpret_param = pltpu.InterpretParams() if interpret else False
 
-    best_score, best_idx = pl.pallas_call(
+    best_score_2d, best_idx_2d = pl.pallas_call(
         partial(_pallas_assign_kernel, num_k_blocks=num_k_blocks, bk=bk),
         out_shape=(
-            jax.ShapeDtypeStruct((n_pad,), jnp.float32),
-            jax.ShapeDtypeStruct((n_pad,), jnp.int32),
+            jax.ShapeDtypeStruct((n_pad, 128), jnp.float32),
+            jax.ShapeDtypeStruct((n_pad, 128), jnp.int32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -149,22 +175,22 @@ def pallas_assign_tpu(
             in_specs=[
                 pl.BlockSpec((bm, d_pad), lambda i, j: (i, 0)),
                 pl.BlockSpec((bk, d_pad), lambda i, j: (j, 0)),
-                pl.BlockSpec((bk,), lambda i, j: (j,)),
+                pl.BlockSpec((8, bk), lambda i, j: (0, j)),
             ],
             out_specs=[
-                pl.BlockSpec((bm,), lambda i, j: (i,)),
-                pl.BlockSpec((bm,), lambda i, j: (i,)),
+                pl.BlockSpec((bm, 128), lambda i, j: (i, 0)),
+                pl.BlockSpec((bm, 128), lambda i, j: (i, 0)),
             ],
             scratch_shapes=[
-                pltpu.VMEM((bm,), jnp.float32),
-                pltpu.VMEM((bm,), jnp.int32),
+                pltpu.VMEM((bm, 128), jnp.float32),
+                pltpu.VMEM((bm, 128), jnp.int32),
             ],
         ),
         interpret=interpret_param,
-    )(x_in, c_in, c_norm_in)
+    )(x_in, c_in, c_norm_2d)
 
-    best_score = best_score[:n]
-    best_idx = best_idx[:n]
+    best_score = best_score_2d[:n, 0]
+    best_idx = best_idx_2d[:n, 0]
     if spherical:
         return best_score, best_idx
     x_f32 = x_rep.astype(jnp.float32)

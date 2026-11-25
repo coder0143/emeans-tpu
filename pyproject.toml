@@ -1,0 +1,88 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emeans-tpu"
+version = "0.1.0"
+description = "Fast, scalable JAX/XLA implementation of the e-means clustering algorithm for Google TPUs, GPUs, and CPUs"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "emeans-tpu contributors" },
+]
+keywords = [
+    "clustering",
+    "k-means",
+    "e-means",
+    "tpu",
+    "jax",
+    "flax",
+    "machine-learning",
+    "vector-search",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "jax>=0.4.30",
+]
+
+[project.optional-dependencies]
+tpu = [
+    "jax[tpu]>=0.4.30",
+]
+cuda = [
+    "jax[cuda12]>=0.4.30",
+]
+faiss = [
+    "faiss-cpu>=1.8.0",
+]
+viz = [
+    "matplotlib>=3.7",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "scikit-learn>=1.3",
+    "matplotlib>=3.7",
+]
+all = [
+    "emeans-tpu[faiss,viz,dev]",
+]
+
+[project.urls]
+Homepage = "https://github.com/facebookresearch/faiss/tree/main/contrib/e_means"
+Paper = "https://arxiv.org/abs/2611.09501"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra -q"
+markers = [
+    "tpu: tests specifically targeting Google Cloud TPU hardware",
+    "gpu: tests targeting CUDA GPU execution",
+    "slow: longer-running numerical convergence tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]

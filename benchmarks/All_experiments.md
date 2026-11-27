@@ -174,12 +174,12 @@ em = ShardedEmeans(d=128, k=32_768, nepochs=3, seed=42, mesh=mesh, capture_assig
 centroids, _ = em.train(x_tr)
 print("Sharded Test MSE:", evaluate_mse(x_te, np.asarray(centroids)))
 
-# Dual finalization (track_slow_ema=True produces slow_centroids alongside centroids)
+# Dual finalization (track_slow_ema=True produces slow_ema_centroids alongside centroids)
 x_reg = generate_synthetic_dataset("gaussian_mixture", n=272_144, d=128, k=8_192, seed=19)
 em_reg = DistributedEmeans(128, 8_192, nepochs=3, finalization="last_epoch_mean", track_slow_ema=True, mesh=mesh)
 c_last, _ = em_reg.train(x_reg[:262_144])
 print("Last-epoch Test MSE:", evaluate_mse(x_reg[262_144:], np.asarray(c_last)))
-print("Slow-EMA   Test MSE:", evaluate_mse(x_reg[262_144:], np.asarray(em_reg.slow_centroids)))
+print("Slow-EMA   Test MSE:", evaluate_mse(x_reg[262_144:], np.asarray(em_reg.slow_ema_centroids)))
 ```
 
 ---
